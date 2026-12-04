@@ -405,6 +405,19 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 	decision.QosFlowUsage = request.QosFlowUsage
 	// TODO: Trigger about UMC, ADC, NetLoc,...
 	decision.PolicyCtrlReqTriggers = util.PolicyControlReqTrigToArray(0x40780f)
+		// Usage monitoring control at PDU session level (TS 29.512 clause 4.2.6.5.3.1)
+	if util.CheckSuppFeat(decision.SuppFeat, umcFeatureNumber) {
+		if umData := buildSessionUsageMonitoring(&smData, request.SliceInfo, request.Dnn); umData != nil {
+			decision.UmDecs = map[string]*models.Pcf_SMPolCtrl_UsageMonitoringData{umData.UmId: umData}
+			decision.SessRules[SessRuleId].RefUmData = umData.UmId
+			usRe := models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_US_RE
+			if !slices.Contains(decision.PolicyCtrlReqTriggers, usRe) {
+				decision.PolicyCtrlReqTriggers = append(decision.PolicyCtrlReqTriggers, usRe)
+			}
+			logger.SmPolicyLog.Infof("UMC: session usage monitoring [%s] for SM policy [%s], volume threshold %d bytes",
+				umData.UmId, smPolicyID, umData.VolumeThreshold)
+		}
+	}
 	smPolicyData.PolicyDecision = &decision
 	// TODO: PCC rule, PraInfo ...
 	// Get Application Data Influence Data from UDR
