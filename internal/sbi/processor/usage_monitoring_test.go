@@ -6,7 +6,7 @@ import (
 	"github.com/free5gc/openapi/models"
 )
 
-func TestBuildSessionUsageMonitoring(t *testing.T) {
+func TestFindSessionUsage(t *testing.T) {
 	slice := &models.Snssai{Sst: 1, Sd: "010203"}
 	limits := map[string]models.Udr_DR_UsageMonDataLimit{
 		"umc-limit-1": {
@@ -20,19 +20,19 @@ func TestBuildSessionUsageMonitoring(t *testing.T) {
 	}
 
 	tests := []struct {
-		name       string
-		smData     *models.Udr_DR_SmPolicyData
-		slice      *models.Snssai
-		dnn        string
-		wantNil    bool
-		wantVolume int64
+		name          string
+		smData        *models.Udr_DR_SmPolicyData
+		slice         *models.Snssai
+		dnn           string
+		wantNil       bool
+		wantRemaining int64
 	}{
 		{
-			name:       "limit applies, no remaining usage yet",
-			smData:     &models.Udr_DR_SmPolicyData{UmDataLimits: limits},
-			slice:      slice,
-			dnn:        "internet",
-			wantVolume: 52428800,
+			name:          "limit applies, no remaining usage yet",
+			smData:        &models.Udr_DR_SmPolicyData{UmDataLimits: limits},
+			slice:         slice,
+			dnn:           "internet",
+			wantRemaining: 52428800,
 		},
 		{
 			name: "remaining usage takes precedence",
@@ -45,9 +45,21 @@ func TestBuildSessionUsageMonitoring(t *testing.T) {
 					},
 				},
 			},
-			slice:      slice,
-			dnn:        "internet",
-			wantVolume: 1000,
+			slice:         slice,
+			dnn:           "internet",
+			wantRemaining: 1000,
+		},
+		{
+			name: "exhausted remaining usage",
+			smData: &models.Udr_DR_SmPolicyData{
+				UmDataLimits: limits,
+				UmData: map[string]models.Udr_DR_UsageMonData{
+					"umc-limit-1": {LimitId: "umc-limit-1", AllowedUsage: &models.Nef_UsageThreshold{}},
+				},
+			},
+			slice:         slice,
+			dnn:           "internet",
+			wantRemaining: 0,
 		},
 		{
 			name:    "other DNN",
@@ -74,21 +86,24 @@ func TestBuildSessionUsageMonitoring(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := buildSessionUsageMonitoring(tt.smData, tt.slice, tt.dnn)
+			got := findSessionUsage(tt.smData, tt.slice, tt.dnn)
 			if tt.wantNil {
 				if got != nil {
-					t.Fatalf("expected no usage monitoring, got %+v", got)
+					t.Fatalf("expected no usage limit, got %+v", got)
 				}
 				return
 			}
 			if got == nil {
-				t.Fatal("expected usage monitoring, got nil")
+				t.Fatal("expected a usage limit, got nil")
 			}
-			if got.UmId != "umc-limit-1" {
-				t.Errorf("UmId = %q, want umc-limit-1", got.UmId)
+			if got.LimitID != "umc-limit-1" {
+				t.Errorf("LimitID = %q, want umc-limit-1", got.LimitID)
 			}
-			if got.VolumeThreshold != tt.wantVolume {
-				t.Errorf("VolumeThreshold = %d, want %d", got.VolumeThreshold, tt.wantVolume)
+			if got.Limit != 52428800 {
+				t.Errorf("Limit = %d, want 52428800", got.Limit)
+			}
+			if got.Remaining != tt.wantRemaining {
+				t.Errorf("Remaining = %d, want %d", got.Remaining, tt.wantRemaining)
 			}
 		})
 	}

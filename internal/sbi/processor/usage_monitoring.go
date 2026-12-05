@@ -12,18 +12,27 @@ import (
 // umcFeatureNumber is the number of the "UMC" feature of Npcf_SMPolicyControl (TS 29.512 clause 5.8).
 const umcFeatureNumber = 5
 
-// buildSessionUsageMonitoring returns the PDU session level usage monitoring decision for a new
-// SM policy, or nil when none applies (TS 29.512 clause 4.2.6.5.3.1).
+// sessionUsage is the usage limit applying to a PDU session and its remaining allowed usage.
+type sessionUsage struct {
+	LimitID   string
+	UmLevel   models.Udr_DR_UsageMonLevel
+	Scopes    map[string]models.Udr_DR_UsageMonDataScope
+	Limit     int64 // total volume of the usage limit, in bytes
+	Remaining int64 // remaining allowed total volume, in bytes
+}
+
+// findSessionUsage returns the PDU session level usage limit applying to the S-NSSAI and DNN of a
+// PDU session, with its remaining allowed usage, or nil if none applies.
 //
 // The limit comes from the subscriber's SM policy data in the UDR (TS 29.519): "umDataLimits"
 // holds the usage limits, keyed by limit ID, and "umData" holds the remaining allowed usage of
 // each limit. The limit ID is reused as the usage monitoring ID (umId), so that a later usage
-// report can be mapped back to the UDR record.
-func buildSessionUsageMonitoring(
+// report can be mapped back to the UDR record. Only total volume limits are supported.
+func findSessionUsage(
 	smData *models.Udr_DR_SmPolicyData,
 	sliceInfo *models.Snssai,
 	dnn string,
-) *models.Pcf_SMPolCtrl_UsageMonitoringData {
+) *sessionUsage {
 	if smData == nil || len(smData.UmDataLimits) == 0 {
 		return nil
 	}
@@ -37,24 +46,23 @@ func buildSessionUsageMonitoring(
 		if !usageMonScopeMatches(limit.Scopes, sliceInfo, dnn) {
 			continue
 		}
+		if limit.UsageLimit == nil || limit.UsageLimit.TotalVolume <= 0 {
+			continue
+		}
 
 		limitID := limit.LimitId
 		if limitID == "" {
 			limitID = key
 		}
-
+		usage := &sessionUsage{
+			LimitID: limitID, UmLevel: limit.UmLevel, Scopes: limit.Scopes,
+			Limit: limit.UsageLimit.TotalVolume, Remaining: limit.UsageLimit.TotalVolume,
+		}
 		// Remaining allowed usage takes precedence over the configured limit.
-		allowed := limit.UsageLimit
 		if remain, ok := smData.UmData[limitID]; ok && remain.AllowedUsage != nil {
-			allowed = remain.AllowedUsage
+			usage.Remaining = max(remain.AllowedUsage.TotalVolume, 0)
 		}
-		if allowed == nil || (allowed.TotalVolume <= 0 && allowed.UplinkVolume <= 0 &&
-			allowed.DownlinkVolume <= 0 && allowed.Duration <= 0) {
-			continue
-		}
-
-		umData := util.CreateUmData(limitID, *allowed)
-		return &umData
+		return usage
 	}
 	return nil
 }

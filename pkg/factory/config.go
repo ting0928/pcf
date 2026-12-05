@@ -88,6 +88,8 @@ type Configuration struct {
 	// NfHeartBeatTimer is the fallback heartbeat interval in seconds, from 1 to
 	// 3600 as the NRF accepts. The interval the NRF assigns always wins.
 	NfHeartBeatTimer int32 `yaml:"nfHeartBeatTimer,omitempty" valid:"optional,range(1|3600)"`
+	// UsageMonitoring is the policy applied with usage monitoring control, see usage_monitoring.go
+	UsageMonitoring *UsageMonitoring `yaml:"usageMonitoring,omitempty" valid:"-"`
 }
 
 type Logger struct {
@@ -144,6 +146,12 @@ func (c *Configuration) validate() (bool, error) {
 
 	if c.Mongodb != nil {
 		if _, err := c.Mongodb.validate(); err != nil {
+			return false, err
+		}
+	}
+
+	if c.UsageMonitoring != nil {
+		if err := c.UsageMonitoring.validate(); err != nil {
 			return false, err
 		}
 	}

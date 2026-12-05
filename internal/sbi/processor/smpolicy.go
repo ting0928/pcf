@@ -405,17 +405,15 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 	decision.QosFlowUsage = request.QosFlowUsage
 	// TODO: Trigger about UMC, ADC, NetLoc,...
 	decision.PolicyCtrlReqTriggers = util.PolicyControlReqTrigToArray(0x40780f)
-		// Usage monitoring control at PDU session level (TS 29.512 clause 4.2.6.5.3.1)
+	// Usage monitoring control at PDU session level (TS 29.512 clause 4.2.6.5.3.1)
 	if util.CheckSuppFeat(decision.SuppFeat, umcFeatureNumber) {
-		if umData := buildSessionUsageMonitoring(&smData, request.SliceInfo, request.Dnn); umData != nil {
-			decision.UmDecs = map[string]*models.Pcf_SMPolCtrl_UsageMonitoringData{umData.UmId: umData}
-			decision.SessRules[SessRuleId].RefUmData = umData.UmId
-			usRe := models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_US_RE
-			if !slices.Contains(decision.PolicyCtrlReqTriggers, usRe) {
-				decision.PolicyCtrlReqTriggers = append(decision.PolicyCtrlReqTriggers, usRe)
+		if usage := findSessionUsage(&smData, request.SliceInfo, request.Dnn); usage != nil {
+			if threshold := applySessionUsagePolicy(&decision, decision.SessRules[SessRuleId], usage,
+				smPolicyID); threshold > 0 {
+				logger.SmPolicyLog.Infof("UMC: session usage monitoring [%s] for SM policy [%s], "+
+					"volume threshold %d bytes (%d of %d bytes remaining)",
+					usage.LimitID, smPolicyID, threshold, usage.Remaining, usage.Limit)
 			}
-			logger.SmPolicyLog.Infof("UMC: session usage monitoring [%s] for SM policy [%s], volume threshold %d bytes",
-				umData.UmId, smPolicyID, umData.VolumeThreshold)
 		}
 	}
 	smPolicyData.PolicyDecision = &decision
@@ -882,6 +880,7 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 		// Access Network Charging Correlation Info (subsclause 4.2.6.5.1, 4.2.4.13 in TS29512)
 		// request.AccNetChIds
 		case models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_US_RE: // UMC (subsclause 4.2.4.10, 5.8 in TS29512)
+			p.handleAccumulatedUsage(smPolicy, smPolicyId, request.AccuUsageReports, decisionBefore)
 			afNotif := models.Pcf_PolAuth_AfEventNotification{
 				Event: models.Pcf_PolAuth_AfEvent_USAGE_REPORT,
 			}
