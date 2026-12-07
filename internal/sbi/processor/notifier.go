@@ -55,7 +55,15 @@ func (p *Processor) HandleInfluenceDataUpdateNotify(
 
 	smPolicyID := fmt.Sprintf("%s-%s", supi, pduSessionId)
 	ue := p.Context().PCFUeFindByPolicyId(smPolicyID)
-	storedPolicy := ue.LoadSmPolicy(smPolicyID)
+	if ue == nil {
+		problemDetail := util.GetProblemDetail("smPolicyID not found in PCF", util.CONTEXT_NOT_FOUND)
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
+		c.JSON(int(problemDetail.Status), problemDetail)
+		return
+	}
+	ue.SmPolicyLifecycleMu.Lock()
+	defer ue.SmPolicyLifecycleMu.Unlock()
+	smPolicyKey, storedPolicy := ue.LoadSmPolicyByResourceID(smPolicyID)
 	if storedPolicy == nil {
 		problemDetail := util.GetProblemDetail("smPolicyID not found in PCF", util.CONTEXT_NOT_FOUND)
 		logger.CallbackLog.Error(problemDetail.Detail)
@@ -63,9 +71,16 @@ func (p *Processor) HandleInfluenceDataUpdateNotify(
 		c.JSON(int(problemDetail.Status), problemDetail)
 		return
 	}
+	storedPolicy.LifecycleMu.Lock()
+	defer storedPolicy.LifecycleMu.Unlock()
+	if ue.LoadSmPolicy(smPolicyKey) != storedPolicy {
+		problemDetail := util.GetProblemDetail("smPolicyID not found in PCF", util.CONTEXT_NOT_FOUND)
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
+		c.JSON(int(problemDetail.Status), problemDetail)
+		return
+	}
 	storedPolicy.InfluenceDataMu.Lock()
 	defer storedPolicy.InfluenceDataMu.Unlock()
-
 	// Commit the routing policy only after the entire notification batch succeeds.
 	smPolicy := &pcf_context.UeSmPolicyData{
 		PolicyContext:       storedPolicy.PolicyContext,
@@ -183,7 +198,7 @@ func (p *Processor) HandleInfluenceDataUpdateNotify(
 		if ue.RatingGroupData == nil {
 			ue.RatingGroupData = make(map[string][]int32)
 		}
-		ue.RatingGroupData[smPolicyID] = append(ue.RatingGroupData[smPolicyID], int32(item.id))
+		ue.RatingGroupData[smPolicyKey] = append(ue.RatingGroupData[smPolicyKey], int32(item.id))
 		transferred++
 	}
 	*storedPolicy.PolicyDecision = *smPolicy.PolicyDecision
@@ -191,7 +206,7 @@ func (p *Processor) HandleInfluenceDataUpdateNotify(
 	storedPolicy.ChargingIdGenerator = smPolicy.ChargingIdGenerator
 	storedPolicy.TrafficInfluence = smPolicy.TrafficInfluence
 	smPolicyNotification := models.Pcf_SMPolCtrl_SmPolicyNotification{
-		ResourceUri:      util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, smPolicyID),
+		ResourceUri:      util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, storedPolicy.ResourceID()),
 		SmPolicyDecision: decision,
 	}
 	if len(decision.PccRules) != 0 || len(decision.TraffContDecs) != 0 ||

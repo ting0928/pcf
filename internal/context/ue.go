@@ -11,6 +11,7 @@ import (
 	"github.com/free5gc/openapi/models"
 	"github.com/free5gc/pcf/internal/logger"
 	"github.com/free5gc/util/idgenerator"
+	"github.com/google/uuid"
 )
 
 // key is supi
@@ -28,10 +29,10 @@ type UeContext struct {
 	// Udr Ref
 	UdrUri string
 	// SMPolicy
-	// SmPolicyMu protects the SmPolicyData map: storing, deleting and looking
-	// up SM policies. It does not protect the fields of the policies.
-	SmPolicyMu   sync.RWMutex
-	SmPolicyData map[string]*UeSmPolicyData // use smPolicyId(ue.Supi-pduSessionId) as key
+	// SmPolicyMu protects the SmPolicyData map.
+	SmPolicyMu          sync.RWMutex
+	SmPolicyLifecycleMu sync.Mutex
+	SmPolicyData        map[string]*UeSmPolicyData // use smPolicyId(ue.Supi-pduSessionId) as key
 	// App Session Related
 	// AppSessionIDGenerator uint64
 	AppSessionIDGenerator *idgenerator.IDGenerator
@@ -76,10 +77,10 @@ type UeAMPolicyData struct {
 
 type UeSmPolicyData struct {
 	InfluenceDataMu sync.Mutex
+	LifecycleMu     sync.Mutex
 	// ReportsMu serializes the handling of the reports of the SMF for the SM policy (PCC rule
 	// reports, access network information), which read and modify its PCC rules and AF sessions
 	ReportsMu sync.Mutex
-
 	// PduSessionId    int32
 	// DNN             string
 	// NotificationUri string
@@ -100,11 +101,12 @@ type UeSmPolicyData struct {
 	// Related to GBR
 	RemainGbrUL *float64
 	RemainGbrDL *float64
-	// related to UDR Subscription Data
+	// related to UDR subscription data
 	SmPolicyData *models.Udr_DR_SmPolicyData // Svbscription Data
 	// related to Policy
-	PolicyContext  *models.Pcf_SMPolCtrl_SmPolicyContextData
-	PolicyDecision *models.Pcf_SMPolCtrl_SmPolicyDecision
+	PolicyResourceID string
+	PolicyContext    *models.Pcf_SMPolCtrl_SmPolicyContextData
+	PolicyDecision   *models.Pcf_SMPolCtrl_SmPolicyDecision
 	// related to AppSession
 	AppSessions map[string]bool // related appSessionId
 	// Corresponding UE
@@ -143,9 +145,17 @@ func (ue *UeContext) NewUeAMPolicyData(
 	return ue.AMPolicyData[assolId]
 }
 
-// returns UeSmPolicyData and insert related info to Ue with smPolId
+// returns UeSmPolicyData and inserts related info into Ue with smPolId.
 func (ue *UeContext) NewUeSmPolicyData(
 	key string, request models.Pcf_SMPolCtrl_SmPolicyContextData, smData *models.Udr_DR_SmPolicyData,
+) *UeSmPolicyData {
+	return ue.NewUeSmPolicyDataWithResourceID(key, request, smData, "")
+}
+
+// NewUeSmPolicyDataWithResourceID publishes a policy with its external resource ID initialized.
+func (ue *UeContext) NewUeSmPolicyDataWithResourceID(
+	key string, request models.Pcf_SMPolCtrl_SmPolicyContextData, smData *models.Udr_DR_SmPolicyData,
+	resourceID string,
 ) *UeSmPolicyData {
 	if smData == nil {
 		return nil
@@ -179,8 +189,42 @@ func (ue *UeContext) NewUeSmPolicyData(
 	data.ChargingIdGenerator = 1
 
 	data.PcfUe = ue
+	data.PolicyResourceID = resourceID
 	ue.StoreSmPolicy(key, &data)
 	return &data
+}
+
+// NewSmPolicyResourceID returns a fresh external SM policy resource ID.
+func (ue *UeContext) NewSmPolicyResourceID(pduSessionID int32) string {
+	return fmt.Sprintf("%s-%d~%s", ue.Supi, pduSessionID, uuid.NewString())
+}
+
+// ResourceID returns the SM policy resource ID used in SBI callbacks.
+func (policy *UeSmPolicyData) ResourceID() string {
+	if policy.PolicyResourceID != "" {
+		return policy.PolicyResourceID
+	}
+	if policy.PcfUe == nil || policy.PolicyContext == nil {
+		return ""
+	}
+	return fmt.Sprintf("%s-%d", policy.PcfUe.Supi, policy.PolicyContext.PduSessionId)
+}
+
+func (policy *UeSmPolicyData) UsageMonitoringActive() bool {
+	if policy == nil || policy.PolicyDecision == nil {
+		return false
+	}
+	for _, um := range policy.PolicyDecision.UmDecs {
+		if um != nil {
+			return true
+		}
+	}
+	for _, rule := range policy.PolicyDecision.SessRules {
+		if rule != nil && rule.RefUmData != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // LoadSmPolicy returns the SM policy stored under smPolicyID, or nil.
@@ -191,6 +235,22 @@ func (ue *UeContext) LoadSmPolicy(smPolicyID string) *UeSmPolicyData {
 	ue.SmPolicyMu.RLock()
 	defer ue.SmPolicyMu.RUnlock()
 	return ue.SmPolicyData[smPolicyID]
+}
+
+// LoadSmPolicyByResourceID returns the internal policy key and the policy identified by an SBI
+// resource ID. A generation-specific ID cannot resolve a newer replacement policy.
+func (ue *UeContext) LoadSmPolicyByResourceID(resourceID string) (string, *UeSmPolicyData) {
+	if ue == nil {
+		return "", nil
+	}
+	key, _, scoped := strings.Cut(resourceID, "~")
+	ue.SmPolicyMu.RLock()
+	defer ue.SmPolicyMu.RUnlock()
+	policy := ue.SmPolicyData[key]
+	if policy == nil || (scoped && policy.PolicyResourceID != resourceID) {
+		return "", nil
+	}
+	return key, policy
 }
 
 // StoreSmPolicy stores policy under smPolicyID.

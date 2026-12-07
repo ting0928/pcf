@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -69,6 +70,27 @@ func TestInfluenceNotificationBatchDeletion(t *testing.T) {
 	}
 }
 
+func TestInfluenceNotificationRejectsStaleGeneration(t *testing.T) {
+	processor, policy := newTrafficInfluenceTestProcessor(t)
+	ue := policy.PcfUe
+	staleID := policy.PolicyResourceID
+	replacement := &pcf_context.UeSmPolicyData{
+		PcfUe:            ue,
+		PolicyContext:    policy.PolicyContext,
+		PolicyDecision:   policy.PolicyDecision,
+		PolicyResourceID: ue.NewSmPolicyResourceID(policy.PolicyContext.PduSessionId),
+	}
+	ue.StoreSmPolicy("imsi-test-1", replacement)
+
+	response := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(response)
+	processor.HandleInfluenceDataUpdateNotify(ctx, "imsi-test",
+		strings.TrimPrefix(staleID, "imsi-test-"), nil)
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("stale callback status = %d, want %d", response.Code, http.StatusNotFound)
+	}
+}
+
 func TestInfluenceNotificationInvalidBatchDoesNotCommitDeletion(t *testing.T) {
 	processor, policy := newTrafficInfluenceTestProcessor(t)
 	before := append([]string(nil), trafficInfluenceGeneratedIDs(policy, "first")...)
@@ -97,12 +119,20 @@ func newTrafficInfluenceTestProcessor(t *testing.T) (*Processor, *pcf_context.Ue
 	gin.SetMode(gin.TestMode)
 	base := util.CreateDefaultPccRules(1)
 	policy := &pcf_context.UeSmPolicyData{
-		PolicyContext: &models.Pcf_SMPolCtrl_SmPolicyContextData{Ipv4Address: "10.60.0.1"},
+		PolicyContext: &models.Pcf_SMPolCtrl_SmPolicyContextData{
+			Supi: "imsi-test", PduSessionId: 1, Ipv4Address: "10.60.0.1",
+		},
 		PolicyDecision: &models.Pcf_SMPolCtrl_SmPolicyDecision{
 			PccRules: map[string]*models.Pcf_SMPolCtrl_PccRule{base.PccRuleId: base},
 		},
 		PccRuleIdGenerator: 2,
 	}
+	ue := &pcf_context.UeContext{
+		Supi:         "imsi-test",
+		SmPolicyData: map[string]*pcf_context.UeSmPolicyData{"imsi-test-1": policy},
+	}
+	policy.PcfUe = ue
+	policy.PolicyResourceID = ue.NewSmPolicyResourceID(1)
 	data := models.Udr_DR_TrafficInfluData{
 		TrafficFilters: []models.Nef_FlowInfo{{FlowDescriptions: []string{"permit out ip from any to assigned"}}},
 		TrafficRoutes:  []models.RouteToLocation{{Dnai: "mec"}},
@@ -113,9 +143,7 @@ func newTrafficInfluenceTestProcessor(t *testing.T) (*Processor, *pcf_context.Ue
 		}
 	}
 	ctx := &pcf_context.PCFContext{}
-	ctx.UePool.Store("imsi-test", &pcf_context.UeContext{
-		SmPolicyData: map[string]*pcf_context.UeSmPolicyData{"imsi-test-1": policy},
-	})
+	ctx.UePool.Store("imsi-test", ue)
 	return &Processor{PCF: &trafficInfluenceTestPCF{ctx: ctx}}, policy
 }
 

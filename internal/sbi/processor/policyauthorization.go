@@ -555,7 +555,7 @@ func (p *Processor) postAppSessCtxProcedure(appSessCtx *models.Pcf_PolAuth_AppSe
 	logger.PolicyAuthLog.Infof("App Session Id[%s] Create", appSessID)
 	// Send Notification to SMF
 	if updateSMpolicy {
-		smPolicyID := fmt.Sprintf("%s-%d", ue.Supi, smPolicy.PolicyContext.PduSessionId)
+		smPolicyID := smPolicy.ResourceID()
 		notification := models.Pcf_SMPolCtrl_SmPolicyNotification{
 			ResourceUri:      util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, smPolicyID),
 			SmPolicyDecision: smPolicy.PolicyDecision,
@@ -656,7 +656,7 @@ func (p *Processor) HandleDeleteAppSessionContext(
 	smPolicy.ArrangeExistEventSubscription()
 
 	// Notify SMF About Pcc Rule moval
-	smPolicyID := fmt.Sprintf("%s-%d", smPolicy.PcfUe.Supi, smPolicy.PolicyContext.PduSessionId)
+	smPolicyID := smPolicy.ResourceID()
 	notification := models.Pcf_SMPolCtrl_SmPolicyNotification{
 		ResourceUri:      util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, smPolicyID),
 		SmPolicyDecision: &deletedSmPolicyDec,
@@ -1046,7 +1046,7 @@ func (p *Processor) HandleModAppSessionContext(
 
 	// Send Notification to SMF
 	if updateSMpolicy {
-		smPolicyID := fmt.Sprintf("%s-%d", smPolicy.PcfUe.Supi, smPolicy.PolicyContext.PduSessionId)
+		smPolicyID := smPolicy.ResourceID()
 		notification := models.Pcf_SMPolCtrl_SmPolicyNotification{
 			ResourceUri:      util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, smPolicyID),
 			SmPolicyDecision: smPolicy.PolicyDecision,
@@ -1093,7 +1093,7 @@ func (p *Processor) HandleDeleteEventsSubscContext(
 
 	// Send Notification to SMF
 	if changed := appSession.SmPolicyData.ArrangeExistEventSubscription(); changed {
-		smPolicyID := fmt.Sprintf("%s-%d", smPolicy.PcfUe.Supi, smPolicy.PolicyContext.PduSessionId)
+		smPolicyID := smPolicy.ResourceID()
 		notification := models.Pcf_SMPolCtrl_SmPolicyNotification{
 			ResourceUri:      util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, smPolicyID),
 			SmPolicyDecision: smPolicy.PolicyDecision,
@@ -1263,7 +1263,7 @@ func (p *Processor) HandleUpdateEventsSubscContext(
 
 	// Send Notification to SMF
 	if updataSmPolicy || changed {
-		smPolicyID := fmt.Sprintf("%s-%d", smPolicy.PcfUe.Supi, smPolicy.PolicyContext.PduSessionId)
+		smPolicyID := smPolicy.ResourceID()
 		notification := models.Pcf_SMPolCtrl_SmPolicyNotification{
 			ResourceUri:      util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, smPolicyID),
 			SmPolicyDecision: smPolicy.PolicyDecision,

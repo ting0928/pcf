@@ -1,7 +1,9 @@
 package processor
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +17,8 @@ import (
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
 	pcf_context "github.com/free5gc/pcf/internal/context"
+	"github.com/free5gc/pcf/internal/sbi/consumer"
+	"github.com/free5gc/pcf/pkg/factory"
 )
 
 // AF session termination initiated by the PCF (TS 29.514 clause 4.2.5.3) and the access network
@@ -28,6 +32,70 @@ var terminationTestUeLoc = &models.UserLocation{NrLocation: &models.NrLocation{
 		return &ts
 	}(),
 }}
+
+const settlementTestUdrURI = "http://udr.example"
+
+type settlementTestApp struct {
+	cfg *factory.Config
+	ctx *pcf_context.PCFContext
+}
+
+func (a *settlementTestApp) Config() *factory.Config          { return a.cfg }
+func (a *settlementTestApp) Context() *pcf_context.PCFContext { return a.ctx }
+func (a *settlementTestApp) CancelContext() context.Context   { return context.Background() }
+
+type settlementTestPCF struct {
+	cfg      *factory.Config
+	ctx      *pcf_context.PCFContext
+	consumer *consumer.Consumer
+}
+
+func (p *settlementTestPCF) Config() *factory.Config          { return p.cfg }
+func (p *settlementTestPCF) Context() *pcf_context.PCFContext { return p.ctx }
+func (p *settlementTestPCF) Consumer() *consumer.Consumer     { return p.consumer }
+func (p *settlementTestPCF) SetLogEnable(bool)                {}
+func (p *settlementTestPCF) SetLogLevel(string)               {}
+func (p *settlementTestPCF) SetReportCaller(bool)             {}
+func (p *settlementTestPCF) Start()                           {}
+func (p *settlementTestPCF) Terminate()                       {}
+
+func newFinalSettlementTest(t *testing.T) (*Processor, *pcf_context.UeContext,
+	*pcf_context.UeSmPolicyData, string) {
+	t.Helper()
+	cfg := &factory.Config{Configuration: &factory.Configuration{}}
+	ctx := &pcf_context.PCFContext{}
+	udrConsumer, err := consumer.NewConsumer(&settlementTestApp{cfg: cfg, ctx: ctx})
+	require.NoError(t, err)
+	p := &Processor{PCF: &settlementTestPCF{cfg: cfg, ctx: ctx, consumer: udrConsumer}}
+
+	const supi = "imsi-208930000001241"
+	ue, err := pcf_context.NewUeContext(supi)
+	require.NoError(t, err)
+	ue.UdrUri = settlementTestUdrURI
+	const policyKey = supi + "-1"
+	policy := &pcf_context.UeSmPolicyData{
+		PcfUe: ue,
+		SmPolicyData: &models.Udr_DR_SmPolicyData{
+			UmDataLimits: map[string]models.Udr_DR_UsageMonDataLimit{
+				"umc-limit-1": {UsageLimit: &models.Nef_UsageThreshold{TotalVolume: testLimit}},
+			},
+			UmData: map[string]models.Udr_DR_UsageMonData{
+				"umc-limit-1": {
+					AllowedUsage: &models.Nef_UsageThreshold{TotalVolume: testLimit / 2},
+				},
+			},
+		},
+		PolicyContext: &models.Pcf_SMPolCtrl_SmPolicyContextData{
+			Supi: supi, PduSessionId: 1, Dnn: "internet", SliceInfo: &models.Snssai{Sst: 1},
+		},
+		PolicyDecision: &models.Pcf_SMPolCtrl_SmPolicyDecision{},
+	}
+	policy.PolicyResourceID = ue.NewSmPolicyResourceID(policy.PolicyContext.PduSessionId)
+	ue.StoreSmPolicy(policyKey, policy)
+	ctx.UePool.Store(supi, ue)
+	t.Cleanup(func() { ctx.UePool.Delete(supi) })
+	return p, ue, policy, policy.PolicyResourceID
+}
 
 // terminateWithAni terminates the SM policy of the AF session as the SMF does when the PDU session
 // is released, providing the access network information, and checks the AF is asked to delete it.
@@ -231,4 +299,129 @@ func TestAppSessionTerminationSkipsAppSessionBeingDeleted(t *testing.T) {
 			require.Equal(t, tc.sent, sent)
 		})
 	}
+}
+func TestStaleSmPolicyDeleteDoesNotDeleteReplacement(t *testing.T) {
+	p, appSession := newAniTestSession(t, netLocSuppFeat, netLocSuppFeat)
+	oldUe := appSession.SmPolicyData.PcfUe
+	staleID := oldUe.NewSmPolicyResourceID(appSession.SmPolicyData.PolicyContext.PduSessionId)
+
+	replacementUe, err := pcf_context.NewUeContext(aniTestSupi)
+	require.NoError(t, err)
+	replacement := &pcf_context.UeSmPolicyData{
+		PcfUe:          replacementUe,
+		PolicyContext:  appSession.SmPolicyData.PolicyContext,
+		PolicyDecision: appSession.SmPolicyData.PolicyDecision,
+	}
+	replacement.PolicyResourceID = replacementUe.NewSmPolicyResourceID(
+		replacement.PolicyContext.PduSessionId)
+	replacementUe.StoreSmPolicy(aniTestSmPolicyID, replacement)
+	pcf_context.GetSelf().UePool.Store(aniTestSupi, replacementUe)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	p.HandleDeleteSmPolicyContextRequest(c, staleID, nil)
+
+	require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+	require.Same(t, replacement, replacementUe.LoadSmPolicy(aniTestSmPolicyID))
+}
+func TestSmPolicyDeleteSettlesUsageBeforeDelete(t *testing.T) {
+	openapi.InterceptInnerHttp2Client(t, false)
+	t.Cleanup(gock.Off)
+	p, ue, policy, policyID := newFinalSettlementTest(t)
+	const tail = int64(1000800)
+	deleteData := &models.Pcf_SMPolCtrl_SmPolicyDeleteData{
+		AccuUsageReports: []models.Pcf_SMPolCtrl_AccuUsageReport{
+			{RefUmIds: "umc-limit-1", VolUsage: tail},
+		},
+	}
+
+	var patches []models.Udr_DR_SmPolicyDataPatch
+	capturePatch := func(req *http.Request, _ *gock.Request) (bool, error) {
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			return false, err
+		}
+		var patch models.Udr_DR_SmPolicyDataPatch
+		if err := json.Unmarshal(body, &patch); err != nil {
+			return false, err
+		}
+		patches = append(patches, patch)
+		return true, nil
+	}
+	gock.New(settlementTestUdrURI).Patch("/.*").
+		AddMatcher(capturePatch).ReplyError(errors.New("ambiguous UDR response"))
+	gock.New(settlementTestUdrURI).Patch("/.*").
+		AddMatcher(capturePatch).Reply(http.StatusNoContent)
+	gock.New(settlementTestUdrURI).Delete("/.*").Reply(http.StatusNoContent)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	p.HandleDeleteSmPolicyContextRequest(c, policyID, deleteData)
+	require.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
+	_, retained := ue.LoadSmPolicyByResourceID(policyID)
+	require.Same(t, policy, retained)
+	require.Equal(t, int64(testLimit/2), policy.SmPolicyData.UmData["umc-limit-1"].AllowedUsage.TotalVolume)
+
+	w = httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(w)
+	p.HandleDeleteSmPolicyContextRequest(c, policyID, deleteData)
+	require.Equal(t, http.StatusNoContent, c.Writer.Status(), w.Body.String())
+	require.Len(t, patches, 2)
+	for _, patch := range patches {
+		require.Equal(t, testLimit/2-tail,
+			patch.UmData["umc-limit-1"].AllowedUsage.TotalVolume)
+	}
+	require.Equal(t, testLimit/2-tail,
+		policy.SmPolicyData.UmData["umc-limit-1"].AllowedUsage.TotalVolume)
+
+	w = httptest.NewRecorder()
+	c, _ = gin.CreateTestContext(w)
+	p.HandleDeleteSmPolicyContextRequest(c, policyID, deleteData)
+	require.Equal(t, http.StatusNotFound, w.Code, w.Body.String())
+	require.Len(t, patches, 2)
+	require.True(t, gock.IsDone(), "expected both PATCH requests and influence cleanup")
+}
+
+func TestSmPolicyUsageFailureLeavesDeleteRetryTarget(t *testing.T) {
+	openapi.InterceptInnerHttp2Client(t, false)
+	t.Cleanup(gock.Off)
+	p, ue, policy, policyID := newFinalSettlementTest(t)
+	policy.PolicyDecision = &models.Pcf_SMPolCtrl_SmPolicyDecision{
+		SessRules: map[string]*models.Pcf_SMPolCtrl_SessionRule{
+			"SessRuleId-1": {SessRuleId: "SessRuleId-1", RefUmData: "umc-limit-1"},
+		},
+		UmDecs: map[string]*models.Pcf_SMPolCtrl_UsageMonitoringData{
+			"umc-limit-1": {UmId: "umc-limit-1", VolumeThreshold: testLimit / 2},
+		},
+	}
+	report := models.Pcf_SMPolCtrl_AccuUsageReport{RefUmIds: "umc-limit-1", VolUsage: 1000800}
+	before, err := snapshotSmPolicyDecision(policy.PolicyDecision)
+	require.NoError(t, err)
+
+	gock.New(settlementTestUdrURI).Patch("/.*").
+		ReplyError(errors.New("ambiguous UDR response"))
+	require.Error(t, p.handleAccumulatedUsage(policy, policyID, []models.Pcf_SMPolCtrl_AccuUsageReport{report}, before))
+	require.Equal(t, int64(testLimit/2),
+		policy.SmPolicyData.UmData["umc-limit-1"].AllowedUsage.TotalVolume)
+
+	var patch models.Udr_DR_SmPolicyDataPatch
+	gock.New(settlementTestUdrURI).Patch("/.*").
+		AddMatcher(func(req *http.Request, _ *gock.Request) (bool, error) {
+			body, readErr := io.ReadAll(req.Body)
+			if readErr != nil {
+				return false, readErr
+			}
+			return true, json.Unmarshal(body, &patch)
+		}).Reply(http.StatusNoContent)
+	gock.New(settlementTestUdrURI).Delete("/.*").Reply(http.StatusNoContent)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	p.HandleDeleteSmPolicyContextRequest(c, policyID,
+		&models.Pcf_SMPolCtrl_SmPolicyDeleteData{AccuUsageReports: []models.Pcf_SMPolCtrl_AccuUsageReport{report}})
+	require.Equal(t, http.StatusNoContent, c.Writer.Status(), w.Body.String())
+	require.Equal(t, int64(testLimit/2)-report.VolUsage,
+		patch.UmData["umc-limit-1"].AllowedUsage.TotalVolume)
+	_, deleted := ue.LoadSmPolicyByResourceID(policyID)
+	require.Nil(t, deleted)
 }

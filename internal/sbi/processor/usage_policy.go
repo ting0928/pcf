@@ -98,6 +98,14 @@ func applySessionUsagePolicy(
 	return threshold
 }
 
+func deductUsageReport(usage *sessionUsage, report models.Pcf_SMPolCtrl_AccuUsageReport) bool {
+	if usage == nil || report.RefUmIds != usage.LimitID {
+		return false
+	}
+	usage.Remaining = max(usage.Remaining-max(report.VolUsage, 0), 0)
+	return true
+}
+
 // handleAccumulatedUsage handles the accumulated usage reported by the SMF for the usage
 // monitoring of an SM policy (TS 29.512 clause 4.2.4.10): the reported usage is deducted from the
 // remaining allowed usage, which is stored in the UDR, and the usage monitoring policy is enforced
@@ -107,57 +115,127 @@ func applySessionUsagePolicy(
 func (p *Processor) handleAccumulatedUsage(
 	smPolicy *pcf_context.UeSmPolicyData, smPolicyID string,
 	reports []models.Pcf_SMPolCtrl_AccuUsageReport, before smPolicyDecisionSnapshot,
-) {
+) error {
 	decision, policyContext := smPolicy.PolicyDecision, smPolicy.PolicyContext
 	sessRule := decision.SessRules[sessionRuleID(policyContext.PduSessionId)]
 	usage := findSessionUsage(smPolicy.SmPolicyData, policyContext.SliceInfo, policyContext.Dnn)
+	settled := usage
+	if usage != nil {
+		copy := *usage
+		settled = &copy
+	}
+	matched := false
 	for _, report := range reports {
-		if usage == nil || sessRule == nil || report.RefUmIds != usage.LimitID {
+		if sessRule == nil || !deductUsageReport(settled, report) {
 			logger.SmPolicyLog.Warnf("UMC: SM policy [%s]: usage report of unknown usage monitoring data [%s]",
 				smPolicyID, report.RefUmIds)
 			continue
 		}
-		usage.Remaining = max(usage.Remaining-max(report.VolUsage, 0), 0)
+		matched = true
 		logger.SmPolicyLog.Infof("UMC: SM policy [%s]: %d bytes used, %d of %d bytes of [%s] remaining",
-			smPolicyID, report.VolUsage, usage.Remaining, usage.Limit, usage.LimitID)
-		p.storeRemainingUsage(smPolicy, usage)
-
-		if threshold := applySessionUsagePolicy(decision, sessRule, usage, smPolicyID); threshold > 0 {
-			logger.SmPolicyLog.Infof("UMC: SM policy [%s]: next volume threshold of [%s] %d bytes",
-				smPolicyID, usage.LimitID, threshold)
-			reprovideUsageMonitoringData(before, usage.LimitID)
-		}
+			smPolicyID, report.VolUsage, settled.Remaining, settled.Limit, settled.LimitID)
 	}
+	if !matched {
+		return nil
+	}
+	if err := p.storeRemainingUsage(smPolicy, settled); err != nil {
+		return err
+	}
+	if threshold := applySessionUsagePolicy(decision, sessRule, settled, smPolicyID); threshold > 0 {
+		logger.SmPolicyLog.Infof("UMC: SM policy [%s]: next volume threshold of [%s] %d bytes",
+			smPolicyID, settled.LimitID, threshold)
+		reprovideUsageMonitoringData(before, settled.LimitID)
+	}
+	return nil
 }
 
-// storeRemainingUsage stores the remaining allowed usage in the SM policy data of the PCF and in
-// the UDR (TS 29.519 clause 5.2.5.3.2, "umData" keyed by limit ID), so that it applies to the
-// later PDU sessions of the subscriber.
-func (p *Processor) storeRemainingUsage(smPolicy *pcf_context.UeSmPolicyData, usage *sessionUsage) {
-	umData := models.Udr_DR_UsageMonData{
+func usageAfterReports(
+	smPolicy *pcf_context.UeSmPolicyData, reports []models.Pcf_SMPolCtrl_AccuUsageReport,
+) *sessionUsage {
+	if len(reports) == 0 {
+		return nil
+	}
+	policyContext := smPolicy.PolicyContext
+	usage := findSessionUsage(smPolicy.SmPolicyData, policyContext.SliceInfo, policyContext.Dnn)
+	if usage == nil {
+		return nil
+	}
+	settled := *usage
+	for _, report := range reports {
+		deductUsageReport(&settled, report)
+	}
+	if settled.Remaining == usage.Remaining {
+		return nil
+	}
+	return &settled
+}
+
+// settleUsageAtDeletion deducts the final reports without changing the QoS policy. It computes an
+// absolute remaining value before the UDR PATCH, so retrying an ambiguous PATCH sends the same
+// value instead of subtracting the report twice.
+func (p *Processor) settleUsageAtDeletion(
+	smPolicy *pcf_context.UeSmPolicyData, reports []models.Pcf_SMPolCtrl_AccuUsageReport,
+) error {
+	usage := usageAfterReports(smPolicy, reports)
+	if usage == nil {
+		return nil
+	}
+	if err := p.persistRemainingUsage(smPolicy, usage); err != nil {
+		return err
+	}
+	p.commitRemainingUsage(smPolicy, usage)
+	logger.SmPolicyLog.Infof("UMC: final usage settlement stored in the UDR: %d bytes of [%s] remaining",
+		usage.Remaining, usage.LimitID)
+	return nil
+}
+
+func remainingUsageData(usage *sessionUsage) models.Udr_DR_UsageMonData {
+	return models.Udr_DR_UsageMonData{
 		LimitId:      usage.LimitID,
 		Scopes:       usage.Scopes,
 		UmLevel:      usage.UmLevel,
 		AllowedUsage: &models.Nef_UsageThreshold{TotalVolume: usage.Remaining},
 	}
+}
+
+func (p *Processor) persistRemainingUsage(
+	smPolicy *pcf_context.UeSmPolicyData, usage *sessionUsage,
+) error {
+	umData := remainingUsageData(usage)
+	ue := smPolicy.PcfUe
+	pd, err := p.Consumer().UpdateSessionManagementPolicyData(p.getUdrUri(ue), ue.Supi,
+		models.Udr_DR_SmPolicyDataPatch{UmData: map[string]models.Udr_DR_UsageMonData{
+			usage.LimitID: umData,
+		}})
+	if err != nil {
+		return err
+	}
+	if pd != nil {
+		return fmt.Errorf("UDR rejected remaining usage: %s", pd.Detail)
+	}
+	return nil
+}
+
+func (p *Processor) commitRemainingUsage(
+	smPolicy *pcf_context.UeSmPolicyData, usage *sessionUsage,
+) {
 	if smPolicy.SmPolicyData.UmData == nil {
 		smPolicy.SmPolicyData.UmData = make(map[string]models.Udr_DR_UsageMonData)
 	}
-	smPolicy.SmPolicyData.UmData[usage.LimitID] = umData
+	smPolicy.SmPolicyData.UmData[usage.LimitID] = remainingUsageData(usage)
+}
 
-	ue := smPolicy.PcfUe
-	udrUri := p.getUdrUri(ue)
-	pd, err := p.Consumer().UpdateSessionManagementPolicyData(udrUri, ue.Supi,
-		models.Udr_DR_SmPolicyDataPatch{UmData: map[string]models.Udr_DR_UsageMonData{usage.LimitID: umData}})
-	switch {
-	case err != nil:
+// storeRemainingUsage persists before changing the in-memory value. This keeps a failed
+// persistence attempt retryable with the same absolute target.
+func (p *Processor) storeRemainingUsage(smPolicy *pcf_context.UeSmPolicyData, usage *sessionUsage) error {
+	if err := p.persistRemainingUsage(smPolicy, usage); err != nil {
 		logger.SmPolicyLog.Errorf("UMC: store remaining usage of [%s] in the UDR: %v", usage.LimitID, err)
-	case pd != nil:
-		logger.SmPolicyLog.Errorf("UMC: store remaining usage of [%s] in the UDR: %s", usage.LimitID, pd.Detail)
-	default:
-		logger.SmPolicyLog.Infof("UMC: remaining usage of [%s] stored in the UDR: %d bytes",
-			usage.LimitID, usage.Remaining)
+		return err
 	}
+	p.commitRemainingUsage(smPolicy, usage)
+	logger.SmPolicyLog.Infof("UMC: remaining usage of [%s] stored in the UDR: %d bytes",
+		usage.LimitID, usage.Remaining)
+	return nil
 }
 
 // reprovideUsageMonitoringData removes the usage monitoring data umID from before, so that the

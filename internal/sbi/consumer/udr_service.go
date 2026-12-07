@@ -263,7 +263,7 @@ func (s *nudrService) GetAccessAndMobilityPolicyData(ue *pcf_context.UeContext) 
 }
 
 func (s *nudrService) CreateInfluenceDataSubscription(
-	ue *pcf_context.UeContext, request models.Pcf_SMPolCtrl_SmPolicyContextData,
+	ue *pcf_context.UeContext, request models.Pcf_SMPolCtrl_SmPolicyContextData, resourceIDs ...string,
 ) (
 	subscriptionID string, problemDetails *models.ProblemDetails, err error,
 ) {
@@ -280,7 +280,11 @@ func (s *nudrService) CreateInfluenceDataSubscription(
 		return "", pd, err
 	}
 	client := s.getDataSubscription(udrUri)
-	trafficInfluSub := s.buildTrafficInfluSub(request)
+	var resourceID string
+	if len(resourceIDs) != 0 {
+		resourceID = resourceIDs[0]
+	}
+	trafficInfluSub := s.buildTrafficInfluSub(request, resourceID)
 	individualInfluenceDataSubscReq := DR.CreateIndividualInfluenceDataSubscriptionRequest{
 		RequestBody: &trafficInfluSub,
 	}
@@ -305,8 +309,20 @@ func (s *nudrService) CreateInfluenceDataSubscription(
 }
 
 func (
-	s *nudrService) buildTrafficInfluSub(request models.Pcf_SMPolCtrl_SmPolicyContextData,
+	s *nudrService) buildTrafficInfluSub(
+	request models.Pcf_SMPolCtrl_SmPolicyContextData, resourceIDs ...string,
 ) models.Udr_DR_TrafficInfluSub {
+	var resourceID string
+	if len(resourceIDs) != 0 {
+		resourceID = resourceIDs[0]
+	}
+	callbackID := strconv.Itoa(int(request.PduSessionId))
+	if resourceID != "" {
+		callbackID = resourceID
+		if prefix := request.Supi + "-"; strings.HasPrefix(resourceID, prefix) {
+			callbackID = strings.TrimPrefix(resourceID, prefix)
+		}
+	}
 	trafficInfluSub := models.Udr_DR_TrafficInfluSub{
 		Dnns:             []string{request.Dnn},
 		Snssais:          []models.Snssai{*request.SliceInfo},
@@ -314,7 +330,7 @@ func (
 		Supis:            []string{request.Supi},
 		NotificationUri: s.consumer.Context().GetIPv4Uri() +
 			pcf_context.InfluenceDataUpdateNotifyUri + "/" +
-			request.Supi + "/" + strconv.Itoa(int(request.PduSessionId)),
+			request.Supi + "/" + callbackID,
 		// TODO: support expiry time and resend subscription when expired
 	}
 	return trafficInfluSub

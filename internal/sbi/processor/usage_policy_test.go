@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/free5gc/openapi/models"
+	pcf_context "github.com/free5gc/pcf/internal/context"
 	"github.com/free5gc/pcf/pkg/factory"
 )
 
@@ -23,6 +24,51 @@ func withThrottlingRules(t *testing.T, rules []factory.ThrottlingRule) {
 		UsageMonitoring: &factory.UsageMonitoring{ThrottlingRules: rules},
 	}}
 	t.Cleanup(func() { factory.PcfConfig = saved })
+}
+func usageSettlementPolicy(remaining int64) *pcf_context.UeSmPolicyData {
+	return &pcf_context.UeSmPolicyData{
+		PolicyContext: &models.Pcf_SMPolCtrl_SmPolicyContextData{Dnn: "internet"},
+		SmPolicyData: &models.Udr_DR_SmPolicyData{
+			UmDataLimits: map[string]models.Udr_DR_UsageMonDataLimit{
+				"umc-limit-1": {UsageLimit: &models.Nef_UsageThreshold{TotalVolume: testLimit}},
+			},
+			UmData: map[string]models.Udr_DR_UsageMonData{
+				"umc-limit-1": {
+					AllowedUsage: &models.Nef_UsageThreshold{TotalVolume: remaining},
+				},
+			},
+		},
+	}
+}
+
+func TestUsageAfterReportsSettlementTarget(t *testing.T) {
+	const tail = int64(1000800)
+	policy := usageSettlementPolicy(testLimit / 2)
+	reports := []models.Pcf_SMPolCtrl_AccuUsageReport{
+		{RefUmIds: "unrelated", VolUsage: testLimit},
+		{RefUmIds: "umc-limit-1", VolUsage: tail},
+	}
+
+	got := usageAfterReports(policy, reports)
+	if got == nil || got.Remaining != testLimit/2-tail {
+		t.Fatalf("settlement remaining = %v, want %d", got, testLimit/2-tail)
+	}
+	if current := findSessionUsage(policy.SmPolicyData, policy.PolicyContext.SliceInfo, policy.PolicyContext.Dnn); current.Remaining != testLimit/2 {
+		t.Fatalf("failed persistence changed local remaining to %d", current.Remaining)
+	}
+	retry := usageAfterReports(policy, reports)
+	if retry == nil || retry.Remaining != got.Remaining {
+		t.Fatalf("retry target = %v, want %d", retry, got.Remaining)
+	}
+}
+
+func TestUsageAfterReportsIgnoresUnrelatedReports(t *testing.T) {
+	policy := usageSettlementPolicy(testLimit / 2)
+	if got := usageAfterReports(policy, []models.Pcf_SMPolCtrl_AccuUsageReport{
+		{RefUmIds: "unrelated", VolUsage: 1234},
+	}); got != nil {
+		t.Fatalf("unrelated settlement = %+v, want none", got)
+	}
 }
 
 func TestNextUsageThresholdAndThrottling(t *testing.T) {

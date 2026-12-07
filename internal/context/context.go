@@ -258,12 +258,15 @@ func (c *PCFContext) AllocBdtPolicyID() (bdtPolicyID string, err error) {
 }
 
 // Find PcfUe which the policyId belongs to
-func (c *PCFContext) PCFUeFindByPolicyId(PolicyId string) *UeContext {
-	index := strings.LastIndex(PolicyId, "-")
+func (c *PCFContext) PCFUeFindByPolicyId(policyID string) *UeContext {
+	if generation := strings.IndexByte(policyID, '~'); generation != -1 {
+		policyID = policyID[:generation]
+	}
+	index := strings.LastIndex(policyID, "-")
 	if index == -1 {
 		return nil
 	}
-	supi := PolicyId[:index]
+	supi := policyID[:index]
 	if supi != "" {
 		if value, ok := c.UePool.Load(supi); ok {
 			ueContext := value.(*UeContext)

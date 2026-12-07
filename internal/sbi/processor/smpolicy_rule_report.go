@@ -257,7 +257,7 @@ func (p *Processor) handleNotificationRuleReports(
 	resourceUri string, ruleReports []models.Pcf_SMPolCtrl_RuleReport,
 ) {
 	smPolicyID := path.Base(resourceUri)
-	smPolicy := p.Context().PCFUeFindByPolicyId(smPolicyID).LoadSmPolicy(smPolicyID)
+	_, smPolicy := p.Context().PCFUeFindByPolicyId(smPolicyID).LoadSmPolicyByResourceID(smPolicyID)
 	if smPolicy == nil {
 		logger.SmPolicyLog.Warnf("PCC rule reports for unknown SM Policy[%s]", smPolicyID)
 		return

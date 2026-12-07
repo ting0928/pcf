@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"go.mongodb.org/mongo-driver/bson"
@@ -344,6 +345,95 @@ func TestFailedCreatePreservesReplacedPolicy(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCreateRejectsMonitoredReplacement(t *testing.T) {
+	mt := mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock))
+	mt.Run("active_usage_monitoring", func(mt *mtest.T) {
+		p, ue, request := allocationTestProcessor(mt.T, mt, 2, 0)
+		policyKey := ue.Supi + "-2"
+		previous := ue.NewUeSmPolicyData(policyKey, request, &models.Udr_DR_SmPolicyData{})
+		previous.PolicyDecision = &models.Pcf_SMPolCtrl_SmPolicyDecision{
+			UmDecs: map[string]*models.Pcf_SMPolCtrl_UsageMonitoringData{
+				"umc-limit-1": {UmId: "umc-limit-1", VolumeThreshold: 100},
+			},
+		}
+
+		response := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(response)
+		p.HandleCreateSmPolicyRequest(c, request)
+		assertProblem(mt.T, response, http.StatusForbidden, util.POLICY_CONTEXT_DENIED)
+		if ue.LoadSmPolicy(policyKey) != previous {
+			mt.Fatal("monitored policy was replaced")
+		}
+	})
+}
+
+func TestCreateWaitsForSmPolicyDeletion(t *testing.T) {
+	mt := mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock))
+	mt.Run("delete_settlement_in_progress", func(mt *mtest.T) {
+		p, ue, request := allocationTestProcessor(mt.T, mt, 2, 0)
+		policyKey := ue.Supi + "-2"
+		previous := ue.NewUeSmPolicyData(policyKey, request, &models.Udr_DR_SmPolicyData{})
+		previous.PolicyDecision = &models.Pcf_SMPolCtrl_SmPolicyDecision{
+			UmDecs: map[string]*models.Pcf_SMPolCtrl_UsageMonitoringData{
+				"umc-limit-1": {UmId: "umc-limit-1", VolumeThreshold: 100},
+			},
+		}
+
+		ue.SmPolicyLifecycleMu.Lock()
+		response := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() {
+			c, _ := gin.CreateTestContext(response)
+			p.HandleCreateSmPolicyRequest(c, request)
+			close(done)
+		}()
+		select {
+		case <-done:
+			mt.Fatal("create ran while deletion held the UE lifecycle")
+		case <-time.After(50 * time.Millisecond):
+		}
+		ue.SmPolicyLifecycleMu.Unlock()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			mt.Fatal("create did not finish after deletion released the UE lifecycle")
+		}
+		assertProblem(mt.T, response, http.StatusForbidden, util.POLICY_CONTEXT_DENIED)
+		if ue.LoadSmPolicy(policyKey) != previous {
+			mt.Fatal("deletion interleaving replaced the monitored policy")
+		}
+	})
+}
+
+func TestUnmonitoredReplacementReadsFreshUdrData(t *testing.T) {
+	mt := mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock))
+	mt.Run("fresh_udr_state", func(mt *mtest.T) {
+		p, ue, request := allocationTestProcessor(mt.T, mt, 2, 0)
+		policyKey := ue.Supi + "-2"
+		previous := ue.NewUeSmPolicyData(policyKey, request, &models.Udr_DR_SmPolicyData{
+			UmData: map[string]models.Udr_DR_UsageMonData{
+				"stale": {AllowedUsage: &models.Nef_UsageThreshold{TotalVolume: 1}},
+			},
+		})
+		previous.PolicyDecision = &models.Pcf_SMPolCtrl_SmPolicyDecision{}
+		mt.AddMockResponses(
+			mockFind(qosFlowDataColl),
+			mockFind(flowRuleDataColl),
+			mockFind(chargingDataColl),
+		)
+		response := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(response)
+		p.HandleCreateSmPolicyRequest(c, request)
+		if response.Code != http.StatusCreated {
+			mt.Fatalf("replacement failed: HTTP %d %s", response.Code, response.Body.String())
+		}
+		current := ue.LoadSmPolicy(policyKey)
+		if current == previous || current.SmPolicyData == nil || len(current.SmPolicyData.UmData) != 0 {
+			mt.Fatal("replacement reused cached UDR state")
+		}
+	})
 }
 
 // Successful replacement must relinquish the previous policy's rating groups.

@@ -1,7 +1,6 @@
 package processor
 
 import (
-	"fmt"
 	"path"
 	"slices"
 	"time"
@@ -235,7 +234,7 @@ func (p *Processor) handleNotificationAccessNetworkInfo(notification *models.Pcf
 		return
 	}
 	smPolicyID := path.Base(notification.ResourceUri)
-	smPolicy := p.Context().PCFUeFindByPolicyId(smPolicyID).LoadSmPolicy(smPolicyID)
+	_, smPolicy := p.Context().PCFUeFindByPolicyId(smPolicyID).LoadSmPolicyByResourceID(smPolicyID)
 	if smPolicy == nil {
 		logger.SmPolicyLog.Warnf("Access network information for unknown SM Policy[%s]", smPolicyID)
 		return
@@ -361,7 +360,7 @@ func (p *Processor) waitAccessNetworkInfo(appSession *pcf_context.AppSessionData
 	appSession.RequireAccessNetworkInfo(reqAnis)
 	smPolicy.AddAccessNetworkInfoRequest(aniReqData(reqAnis), sortedPccRuleIds(appSession.RelatedPccRuleIds))
 
-	smPolicyID := fmt.Sprintf("%s-%d", smPolicy.PcfUe.Supi, smPolicy.PolicyContext.PduSessionId)
+	smPolicyID := smPolicy.ResourceID()
 	notification := models.Pcf_SMPolCtrl_SmPolicyNotification{
 		ResourceUri:      util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, smPolicyID),
 		SmPolicyDecision: smPolicy.PolicyDecision,

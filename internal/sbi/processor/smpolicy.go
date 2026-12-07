@@ -125,34 +125,46 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 		c.JSON(int(problemDetail.Status), problemDetail)
 		return
 	}
-	var smData models.Udr_DR_SmPolicyData
-	smPolicyID := fmt.Sprintf("%s-%d", ue.Supi, request.PduSessionId)
-	smPolicyData := ue.LoadSmPolicy(smPolicyID)
-	if smPolicyData == nil || smPolicyData.SmPolicyData == nil {
-		var response *DR.ReadSessionManagementPolicyDataResponse
-		response, pd, sessionErr := p.Consumer().GetSessionManagementPolicyData(
-			udrUri,
-			ue.Supi,
-			request.SliceInfo,
-			request.Dnn,
-		)
-
-		if sessionErr != nil || response == nil {
-			problemDetail := util.GetProblemDetail("Can't find UE SM Policy Data in UDR", util.USER_UNKNOWN)
-			logger.SmPolicyLog.Warnf("Can't find UE[%s] SM Policy Data in UDR", ue.Supi)
+	smPolicyKey := fmt.Sprintf("%s-%d", ue.Supi, request.PduSessionId)
+	ue.SmPolicyLifecycleMu.Lock()
+	defer ue.SmPolicyLifecycleMu.Unlock()
+	previousPolicy := ue.LoadSmPolicy(smPolicyKey)
+	if previousPolicy != nil {
+		previousPolicy.LifecycleMu.Lock()
+		defer previousPolicy.LifecycleMu.Unlock()
+		if previousPolicy.UsageMonitoringActive() {
+			problemDetail := util.GetProblemDetail(
+				"SM policy replacement is blocked while usage monitoring is active",
+				util.POLICY_CONTEXT_DENIED,
+			)
 			c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
 			c.JSON(int(problemDetail.Status), problemDetail)
 			return
-		} else if pd != nil {
-			c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
-			c.JSON(int(pd.Status), pd)
-			return
 		}
-		smData = *response.Udr_DR_SmPolicyData
-		// TODO: subscribe to UDR
-	} else {
-		smData = *smPolicyData.SmPolicyData
 	}
+	smPolicyID := ue.NewSmPolicyResourceID(request.PduSessionId)
+	var smData models.Udr_DR_SmPolicyData
+	var smPolicyData *pcf_context.UeSmPolicyData
+	response, pd, sessionErr := p.Consumer().GetSessionManagementPolicyData(
+		udrUri,
+		ue.Supi,
+		request.SliceInfo,
+		request.Dnn,
+	)
+
+	if sessionErr != nil || response == nil {
+		problemDetail := util.GetProblemDetail("Can't find UE SM Policy Data in UDR", util.USER_UNKNOWN)
+		logger.SmPolicyLog.Warnf("Can't find UE[%s] SM Policy Data in UDR", ue.Supi)
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
+		c.JSON(int(problemDetail.Status), problemDetail)
+		return
+	} else if pd != nil {
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, pd.Cause)
+		c.JSON(int(pd.Status), pd)
+		return
+	}
+	smData = *response.Udr_DR_SmPolicyData
+	// TODO: subscribe to UDR
 	amPolicy := ue.FindAMPolicy(request.AccessType, request.ServingNetwork)
 	if amPolicy == nil {
 		problemDetail := util.GetProblemDetail("Can't find corresponding AM Policy", util.POLICY_CONTEXT_DENIED)
@@ -170,9 +182,9 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 		ue.Pei = request.Pei
 	}
 	ue.AMPolicyMu.Unlock()
-	creation := newSmPolicyCreation(ue, smPolicyID, pcfSelf.RatingGroupIdGenerator)
+	creation := newSmPolicyCreation(ue, smPolicyKey, pcfSelf.RatingGroupIdGenerator)
 	defer creation.rollback()
-	smPolicyData = ue.NewUeSmPolicyData(smPolicyID, request, &smData)
+	smPolicyData = ue.NewUeSmPolicyDataWithResourceID(smPolicyKey, request, &smData, smPolicyID)
 	// Policy Decision
 	decision := models.Pcf_SMPolCtrl_SmPolicyDecision{
 		SessRules:     make(map[string]*models.Pcf_SMPolCtrl_SessionRule),
@@ -294,7 +306,7 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 		if ue.RatingGroupData == nil {
 			ue.RatingGroupData = make(map[string][]int32)
 		}
-		ue.RatingGroupData[smPolicyID] = append(ue.RatingGroupData[smPolicyID], chgData.RatingGroup)
+		ue.RatingGroupData[smPolicyKey] = append(ue.RatingGroupData[smPolicyKey], chgData.RatingGroup)
 
 		smPolicyData.ChargingIdGenerator++
 	}
@@ -387,7 +399,7 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 				if ue.RatingGroupData == nil {
 					ue.RatingGroupData = make(map[string][]int32)
 				}
-				ue.RatingGroupData[smPolicyID] = append(ue.RatingGroupData[smPolicyID], chgData.RatingGroup)
+				ue.RatingGroupData[smPolicyKey] = append(ue.RatingGroupData[smPolicyKey], chgData.RatingGroup)
 			}
 			if qosRef, ok := flowRule["qosRef"].(float64); ok {
 				util.SetPccRuleRelatedByQosRef(&decision, pccRule, strconv.Itoa(int(qosRef)))
@@ -497,7 +509,7 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 					if ue.RatingGroupData == nil {
 						ue.RatingGroupData = make(map[string][]int32)
 					}
-					ue.RatingGroupData[smPolicyID] = append(ue.RatingGroupData[smPolicyID], chgData.RatingGroup)
+					ue.RatingGroupData[smPolicyKey] = append(ue.RatingGroupData[smPolicyKey], chgData.RatingGroup)
 				}
 			}
 
@@ -512,7 +524,9 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 	}
 
 	// Subscribe to Traffic Influence Data in UDR
-	subscriptionID, problemDetail, err := p.Consumer().CreateInfluenceDataSubscription(ue, request)
+	subscriptionID, problemDetail, err := p.Consumer().CreateInfluenceDataSubscription(
+		ue, request, smPolicyData.ResourceID(),
+	)
 	if problemDetail != nil {
 		logger.SmPolicyLog.Errorf("Subscribe UDR Influence Data Failed Problem[%+v]", problemDetail)
 	} else if err != nil {
@@ -570,7 +584,15 @@ func (p *Processor) HandleDeleteSmPolicyContextRequest(
 	logger.AmPolicyLog.Traceln("Handle SM Policy Delete")
 
 	ue := p.Context().PCFUeFindByPolicyId(smPolicyId)
-	smPolicy := ue.LoadSmPolicy(smPolicyId)
+	if ue == nil {
+		problemDetail := util.GetProblemDetail("smPolicyID not found in PCF", util.CONTEXT_NOT_FOUND)
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
+		c.JSON(int(problemDetail.Status), problemDetail)
+		return
+	}
+	ue.SmPolicyLifecycleMu.Lock()
+	defer ue.SmPolicyLifecycleMu.Unlock()
+	smPolicyKey, smPolicy := ue.LoadSmPolicyByResourceID(smPolicyId)
 	if smPolicy == nil {
 		problemDetail := util.GetProblemDetail("smPolicyID not found in PCF", util.CONTEXT_NOT_FOUND)
 		logger.SmPolicyLog.Warn(problemDetail.Detail)
@@ -578,6 +600,35 @@ func (p *Processor) HandleDeleteSmPolicyContextRequest(
 		c.JSON(int(problemDetail.Status), problemDetail)
 		return
 	}
+
+	smPolicy.LifecycleMu.Lock()
+	defer smPolicy.LifecycleMu.Unlock()
+	smPolicy.ReportsMu.Lock()
+	if ue.LoadSmPolicy(smPolicyKey) != smPolicy {
+		smPolicy.ReportsMu.Unlock()
+		problemDetail := util.GetProblemDetail("smPolicyID not found in PCF", util.CONTEXT_NOT_FOUND)
+		logger.SmPolicyLog.Warn(problemDetail.Detail)
+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
+		c.JSON(int(problemDetail.Status), problemDetail)
+		return
+	}
+	if deleteData != nil {
+		if err := p.settleUsageAtDeletion(smPolicy, deleteData.AccuUsageReports); err != nil {
+			smPolicy.ReportsMu.Unlock()
+			problemDetail := models.ProblemDetails{
+				Title:  "System failure",
+				Status: http.StatusInternalServerError,
+				Detail: err.Error(),
+				Cause:  "SYSTEM_FAILURE",
+			}
+			logger.SmPolicyLog.Errorf("UMC: final usage settlement failed: %v", err)
+			c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
+			c.JSON(http.StatusInternalServerError, problemDetail)
+			return
+		}
+	}
+	ue.DeleteSmPolicy(smPolicyKey)
+	smPolicy.ReportsMu.Unlock()
 
 	pcfSelf := p.Context()
 
@@ -592,20 +643,18 @@ func (p *Processor) HandleDeleteSmPolicyContextRequest(
 	if smPolicy.BsfBindingId != "" {
 		if err := p.Consumer().DeletePCFBinding(smPolicy.BsfBindingId); err != nil {
 			logger.SmPolicyLog.Warnf("Failed to delete PCF binding from BSF: %v", err)
-			// Continue with deletion even if BSF cleanup fails
+			// Continue with policy deletion even if BSF cleanup fails
 		} else {
 			logger.SmPolicyLog.Infof("Successfully deleted PCF binding from BSF: %s", smPolicy.BsfBindingId)
 		}
 	}
 
-	// Unsubscrice UDR
-	ue.DeleteSmPolicy(smPolicyId)
 	logger.SmPolicyLog.Tracef("SMPolicy smPolicyID[%s] DELETE", smPolicyId)
 
 	// Release related App Session (subclause 4.2.5.3 in TS29514)
 	p.terminateAppSessions(smPolicy, deleteData)
 
-	for _, ratingGroup := range ue.RatingGroupData[smPolicyId] {
+	for _, ratingGroup := range ue.RatingGroupData[smPolicyKey] {
 		filterCharging := bson.M{
 			"ueId":        ue.Supi,
 			"ratingGroup": ratingGroup,
@@ -616,7 +665,7 @@ func (p *Processor) HandleDeleteSmPolicyContextRequest(
 		}
 		pcfSelf.RatingGroupIdGenerator.FreeID(int64(ratingGroup))
 	}
-	delete(ue.RatingGroupData, smPolicyId)
+	delete(ue.RatingGroupData, smPolicyKey)
 	c.Status(http.StatusNoContent)
 }
 
@@ -629,7 +678,7 @@ func (p *Processor) HandleGetSmPolicyContextRequest(
 	logger.SmPolicyLog.Traceln("Handle GET SM Policy Request")
 
 	ue := p.Context().PCFUeFindByPolicyId(smPolicyId)
-	smPolicyData := ue.LoadSmPolicy(smPolicyId)
+	_, smPolicyData := ue.LoadSmPolicyByResourceID(smPolicyId)
 	if smPolicyData == nil {
 		problemDetail := util.GetProblemDetail("smPolicyID not found in PCF", util.CONTEXT_NOT_FOUND)
 		logger.SmPolicyLog.Warn(problemDetail.Detail)
@@ -655,12 +704,19 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 	logger.SmPolicyLog.Traceln("Handle updateSmPolicyContext")
 
 	ue := p.Context().PCFUeFindByPolicyId(smPolicyId)
-	smPolicy := ue.LoadSmPolicy(smPolicyId)
+	_, smPolicy := ue.LoadSmPolicyByResourceID(smPolicyId)
 	if smPolicy == nil {
 		problemDetail := util.GetProblemDetail("smPolicyID not found in PCF", util.CONTEXT_NOT_FOUND)
 		logger.SmPolicyLog.Warn(problemDetail.Detail)
 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
 		c.JSON(int(problemDetail.Status), problemDetail)
+		return
+	}
+	smPolicy.LifecycleMu.Lock()
+	defer smPolicy.LifecycleMu.Unlock()
+	if _, current := ue.LoadSmPolicyByResourceID(smPolicyId); current != smPolicy {
+		problem := util.GetProblemDetail("smPolicyID not found in PCF", util.CONTEXT_NOT_FOUND)
+		c.JSON(int(problem.Status), problem)
 		return
 	}
 	smPolicyDecision := smPolicy.PolicyDecision
@@ -879,8 +935,14 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 		case models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_AN_CH_COR:
 		// Access Network Charging Correlation Info (subsclause 4.2.6.5.1, 4.2.4.13 in TS29512)
 		// request.AccNetChIds
-		case models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_US_RE: // UMC (subsclause 4.2.4.10, 5.8 in TS29512)
-			p.handleAccumulatedUsage(smPolicy, smPolicyId, request.AccuUsageReports, decisionBefore)
+		case models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_US_RE: // UMC (subclause 4.2.4.10, 5.8 in TS29512)
+			smPolicy.ReportsMu.Lock()
+			usageErr := p.handleAccumulatedUsage(smPolicy, smPolicyId, request.AccuUsageReports, decisionBefore)
+			smPolicy.ReportsMu.Unlock()
+			if usageErr != nil {
+				errCause = fmt.Sprintf("UMC usage persistence failed: %v", usageErr)
+				break
+			}
 			afNotif := models.Pcf_PolAuth_AfEventNotification{
 				Event: models.Pcf_PolAuth_AfEvent_USAGE_REPORT,
 			}
@@ -1024,6 +1086,9 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
 			}
 			smPolicyContext.UeTimeZone = request.UeTimeZone
 			logger.SmPolicyLog.Tracef("SM Policy Update(%s) Successfully", trigger)
+		}
+		if trigger == models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_US_RE && errCause != "" {
+			break
 		}
 	}
 
