@@ -32,7 +32,9 @@ type UeContext struct {
 	// SmPolicyMu protects the SmPolicyData map.
 	SmPolicyMu          sync.RWMutex
 	SmPolicyLifecycleMu sync.Mutex
-	SmPolicyData        map[string]*UeSmPolicyData // use smPolicyId(ue.Supi-pduSessionId) as key
+	// SmPolicyUsageMu serializes shared UDR usage-limit resets and settlements across sessions.
+	SmPolicyUsageMu sync.Mutex
+	SmPolicyData    map[string]*UeSmPolicyData // use smPolicyId(ue.Supi-pduSessionId) as key
 	// App Session Related
 	// AppSessionIDGenerator uint64
 	AppSessionIDGenerator *idgenerator.IDGenerator

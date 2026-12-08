@@ -419,7 +419,20 @@ func (p *Processor) HandleCreateSmPolicyRequest(
 	decision.PolicyCtrlReqTriggers = util.PolicyControlReqTrigToArray(0x40780f)
 	// Usage monitoring control at PDU session level (TS 29.512 clause 4.2.6.5.3.1)
 	if util.CheckSuppFeat(decision.SuppFeat, umcFeatureNumber) {
-		if usage := findSessionUsage(&smData, request.SliceInfo, request.Dnn); usage != nil {
+		usage, resetErr := p.prepareSessionUsage(smPolicyData)
+		if resetErr != nil {
+			problemDetail := models.ProblemDetails{
+				Title:  "System failure",
+				Status: http.StatusInternalServerError,
+				Detail: resetErr.Error(),
+				Cause:  "SYSTEM_FAILURE",
+			}
+			logger.SmPolicyLog.Errorf("UMC: monthly reset persistence failed: %v", resetErr)
+			c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
+			c.JSON(http.StatusInternalServerError, problemDetail)
+			return
+		}
+		if usage != nil {
 			if threshold := applySessionUsagePolicy(&decision, decision.SessRules[SessRuleId], usage,
 				smPolicyID); threshold > 0 {
 				logger.SmPolicyLog.Infof("UMC: session usage monitoring [%s] for SM policy [%s], "+

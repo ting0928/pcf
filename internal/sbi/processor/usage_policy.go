@@ -66,7 +66,7 @@ func applySessionUsagePolicy(
 	decision *models.Pcf_SMPolCtrl_SmPolicyDecision, sessRule *models.Pcf_SMPolCtrl_SessionRule,
 	usage *sessionUsage, smPolicyID string,
 ) int64 {
-	rules := factory.PcfConfig.GetThrottlingRules()
+	rules := factory.PcfConfig.GetThrottlingRulesForSession(usage.Dnn, usage.SliceInfo)
 	if ambr := throttledSessionAmbr(usage, rules); ambr != nil &&
 		(sessRule.AuthSessAmbr == nil || *sessRule.AuthSessAmbr != *ambr) {
 		sessRule.AuthSessAmbr = ambr
@@ -116,10 +116,17 @@ func (p *Processor) handleAccumulatedUsage(
 	smPolicy *pcf_context.UeSmPolicyData, smPolicyID string,
 	reports []models.Pcf_SMPolCtrl_AccuUsageReport, before smPolicyDecisionSnapshot,
 ) error {
+	smPolicy.PcfUe.SmPolicyUsageMu.Lock()
+	defer smPolicy.PcfUe.SmPolicyUsageMu.Unlock()
+
 	decision, policyContext := smPolicy.PolicyDecision, smPolicy.PolicyContext
 	sessRule := decision.SessRules[sessionRuleID(policyContext.PduSessionId)]
 	usage := findSessionUsage(smPolicy.SmPolicyData, policyContext.SliceInfo, policyContext.Dnn)
 	settled := usage
+	if usage != nil && usage.ResetPending {
+		logger.SmPolicyLog.Infof("UMC: SM policy [%s]: ignoring usage from before monthly reset boundary", smPolicyID)
+		return nil
+	}
 	if usage != nil {
 		copy := *usage
 		settled = &copy
@@ -157,7 +164,7 @@ func usageAfterReports(
 	}
 	policyContext := smPolicy.PolicyContext
 	usage := findSessionUsage(smPolicy.SmPolicyData, policyContext.SliceInfo, policyContext.Dnn)
-	if usage == nil {
+	if usage == nil || usage.ResetPending {
 		return nil
 	}
 	settled := *usage
@@ -176,6 +183,9 @@ func usageAfterReports(
 func (p *Processor) settleUsageAtDeletion(
 	smPolicy *pcf_context.UeSmPolicyData, reports []models.Pcf_SMPolCtrl_AccuUsageReport,
 ) error {
+	smPolicy.PcfUe.SmPolicyUsageMu.Lock()
+	defer smPolicy.PcfUe.SmPolicyUsageMu.Unlock()
+
 	usage := usageAfterReports(smPolicy, reports)
 	if usage == nil {
 		return nil
@@ -195,6 +205,8 @@ func remainingUsageData(usage *sessionUsage) models.Udr_DR_UsageMonData {
 		Scopes:       usage.Scopes,
 		UmLevel:      usage.UmLevel,
 		AllowedUsage: &models.Nef_UsageThreshold{TotalVolume: usage.Remaining},
+		ResetTime:    usage.ResetTime,
+		ResetIds:     usage.ResetIds,
 	}
 }
 

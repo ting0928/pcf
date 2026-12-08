@@ -189,3 +189,52 @@ func TestReprovidedUsageMonitoringDataInUpdate(t *testing.T) {
 		t.Errorf("update %s does not carry the usage monitoring data", updated)
 	}
 }
+
+func TestApplySessionUsagePolicyUsesScopedRulesAndFallback(t *testing.T) {
+	scopedRules := []factory.ThrottlingRule{
+		{RemainingPercent: 75, SessionAmbr: factory.SessionAmbr{Uplink: "4 Mbps", Downlink: "4 Mbps"}},
+		{RemainingPercent: 0, SessionAmbr: factory.SessionAmbr{Uplink: "2 Mbps", Downlink: "2 Mbps"}},
+	}
+	withUsageMonitoring := func(t *testing.T) {
+		t.Helper()
+		saved := factory.PcfConfig
+		factory.PcfConfig = &factory.Config{Configuration: &factory.Configuration{
+			UsageMonitoring: &factory.UsageMonitoring{
+				ThrottlingRules:    testThrottlingRules,
+				ThrottlingProfiles: []factory.ThrottlingProfile{{Dnn: "internet", Snssai: &models.Snssai{Sst: 1, Sd: "010203"}, ThrottlingRules: scopedRules}},
+			},
+		}}
+		t.Cleanup(func() { factory.PcfConfig = saved })
+	}
+
+	t.Run("matching DNN and S-NSSAI use the profile", func(t *testing.T) {
+		withUsageMonitoring(t)
+		decision := &models.Pcf_SMPolCtrl_SmPolicyDecision{}
+		sessRule := &models.Pcf_SMPolCtrl_SessionRule{}
+		usage := &sessionUsage{
+			Limit:     testLimit,
+			Remaining: testLimit * 3 / 4,
+			Dnn:       "INTERNET",
+			SliceInfo: &models.Snssai{Sst: 1, Sd: "010203"},
+		}
+		if threshold := applySessionUsagePolicy(decision, sessRule, usage, "p"); threshold != testLimit*3/4 {
+			t.Fatalf("threshold = %d, want %d", threshold, testLimit*3/4)
+		}
+		if sessRule.AuthSessAmbr == nil || sessRule.AuthSessAmbr.Downlink != "4 Mbps" {
+			t.Fatalf("Session-AMBR = %+v, want 4 Mbps", sessRule.AuthSessAmbr)
+		}
+	})
+
+	t.Run("nonmatching session uses the default rules", func(t *testing.T) {
+		withUsageMonitoring(t)
+		decision := &models.Pcf_SMPolCtrl_SmPolicyDecision{}
+		sessRule := &models.Pcf_SMPolCtrl_SessionRule{}
+		usage := &sessionUsage{Limit: testLimit, Remaining: testLimit, Dnn: "ims"}
+		if threshold := applySessionUsagePolicy(decision, sessRule, usage, "p"); threshold != testLimit/2 {
+			t.Fatalf("threshold = %d, want %d", threshold, testLimit/2)
+		}
+		if sessRule.AuthSessAmbr != nil {
+			t.Fatalf("Session-AMBR = %+v, want unchanged", sessRule.AuthSessAmbr)
+		}
+	})
+}

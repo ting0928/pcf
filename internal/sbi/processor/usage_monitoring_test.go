@@ -2,6 +2,7 @@ package processor
 
 import (
 	"testing"
+	"time"
 
 	"github.com/free5gc/openapi/models"
 )
@@ -96,6 +97,10 @@ func TestFindSessionUsage(t *testing.T) {
 			if got == nil {
 				t.Fatal("expected a usage limit, got nil")
 			}
+			if got.Dnn != tt.dnn || got.SliceInfo != tt.slice {
+				t.Errorf("scope = DNN %q, S-NSSAI %+v; want DNN %q, S-NSSAI %+v",
+					got.Dnn, got.SliceInfo, tt.dnn, tt.slice)
+			}
 			if got.LimitID != "umc-limit-1" {
 				t.Errorf("LimitID = %q, want umc-limit-1", got.LimitID)
 			}
@@ -107,4 +112,87 @@ func TestFindSessionUsage(t *testing.T) {
 			}
 		})
 	}
+}
+func TestMonthlyUsageResetBoundaries(t *testing.T) {
+	slice := &models.Snssai{Sst: 1, Sd: "010203"}
+	start := time.Date(2026, time.January, 31, 12, 0, 0, 0, time.UTC)
+	period := &models.Udr_DR_TimePeriod{Period: models.Udr_DR_Periodicity_MONTHLY}
+	limit := models.Udr_DR_UsageMonDataLimit{
+		LimitId:     "monthly",
+		UmLevel:     models.Udr_DR_UsageMonLevel_SESSION_LEVEL,
+		StartDate:   &start,
+		ResetPeriod: period,
+		UsageLimit:  &models.Nef_UsageThreshold{TotalVolume: 5000},
+	}
+
+	t.Run("no rollover before boundary", func(t *testing.T) {
+		reset := time.Date(2027, time.January, 31, 12, 0, 0, 0, time.UTC)
+		smData := &models.Udr_DR_SmPolicyData{
+			UmDataLimits: map[string]models.Udr_DR_UsageMonDataLimit{"monthly": limit},
+			UmData: map[string]models.Udr_DR_UsageMonData{
+				"monthly": {
+					LimitId:      "monthly",
+					AllowedUsage: &models.Nef_UsageThreshold{TotalVolume: 1000},
+					ResetTime:    &reset,
+				},
+			},
+		}
+		got := findSessionUsageAt(smData, slice, "internet",
+			time.Date(2027, time.January, 30, 12, 0, 0, 0, time.UTC))
+		if got == nil || got.Remaining != 1000 || got.ResetPending {
+			t.Fatalf("unexpected pre-boundary usage: %+v", got)
+		}
+	})
+
+	t.Run("rollover at boundary", func(t *testing.T) {
+		reset := time.Date(2027, time.January, 31, 12, 0, 0, 0, time.UTC)
+		smData := &models.Udr_DR_SmPolicyData{
+			UmDataLimits: map[string]models.Udr_DR_UsageMonDataLimit{"monthly": limit},
+			UmData: map[string]models.Udr_DR_UsageMonData{
+				"monthly": {
+					LimitId:      "monthly",
+					AllowedUsage: &models.Nef_UsageThreshold{TotalVolume: 1000},
+					ResetTime:    &reset,
+				},
+			},
+		}
+		got := findSessionUsageAt(smData, slice, "internet", reset)
+		if got == nil || got.Remaining != 5000 || !got.ResetPending || !got.ResetNeeded {
+			t.Fatalf("unexpected boundary usage: %+v", got)
+		}
+		wantNext := time.Date(2027, time.February, 28, 12, 0, 0, 0, time.UTC)
+		if got.ResetTime == nil || !got.ResetTime.Equal(wantNext) {
+			t.Fatalf("ResetTime = %v, want %v", got.ResetTime, wantNext)
+		}
+	})
+
+	t.Run("first access persists future boundary", func(t *testing.T) {
+		smData := &models.Udr_DR_SmPolicyData{
+			UmDataLimits: map[string]models.Udr_DR_UsageMonDataLimit{"monthly": limit},
+		}
+		got := findSessionUsageAt(smData, slice, "internet",
+			time.Date(2026, time.February, 1, 0, 0, 0, 0, time.UTC))
+		if got == nil || got.Remaining != 5000 || !got.ResetNeeded || got.ResetPending {
+			t.Fatalf("unexpected first-access usage: %+v", got)
+		}
+		wantNext := time.Date(2026, time.February, 28, 12, 0, 0, 0, time.UTC)
+		if got.ResetTime == nil || !got.ResetTime.Equal(wantNext) {
+			t.Fatalf("ResetTime = %v, want %v", got.ResetTime, wantNext)
+		}
+	})
+	t.Run("first access after a missed boundary", func(t *testing.T) {
+		smData := &models.Udr_DR_SmPolicyData{
+			UmDataLimits: map[string]models.Udr_DR_UsageMonDataLimit{"monthly": limit},
+		}
+		got := findSessionUsageAt(smData, slice, "internet",
+			time.Date(2026, time.March, 1, 0, 0, 0, 0, time.UTC))
+		if got == nil || got.Remaining != 5000 || !got.ResetNeeded || got.ResetPending {
+			t.Fatalf("unexpected post-boundary first-access usage: %+v", got)
+		}
+		wantNext := time.Date(2026, time.March, 31, 12, 0, 0, 0, time.UTC)
+		if got.ResetTime == nil || !got.ResetTime.Equal(wantNext) {
+			t.Fatalf("ResetTime = %v, want %v", got.ResetTime, wantNext)
+		}
+	})
+
 }
